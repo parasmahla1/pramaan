@@ -75,7 +75,9 @@ Set-Location backend
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
-The minimal startup check is available at `http://localhost:8000/health`.
+The application information endpoint is available at `http://localhost:8000/`.
+API health checks are available at `/api/v1/health` and `/api/v1/health/db`.
+Interactive API documentation is available at `/docs` (with ReDoc at `/redoc`).
 
 ## Frontend setup
 
@@ -102,7 +104,31 @@ docker compose ps
 docker compose down
 ```
 
-The database is exposed on port `5432` and its data persists in the `postgres_data` Docker volume. On first initialization, Compose enables the installed pgvector extension. By default, Compose uses `pramaan_db`, `pramaan_user`, and the development-only password `change_me`. Set `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, or `POSTGRES_PORT` in the shell or a Compose `.env` file to override these defaults.
+The database is exposed on port `5432` and its data persists in the `postgres_data` Docker volume. On first initialization, Compose enables the installed pgvector extension. By default, Compose uses `pramaan_db`, `pramaan_user`, and the development-only password `change_me`. Set `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, or `POSTGRES_PORT` in the shell or a Compose `.env` file to override these defaults. Keep the credentials in `DATABASE_URL` in `backend/.env` aligned with those Compose values.
+
+Run the database initialization step once the database is healthy to ensure the pgvector extension exists (this does not create business tables):
+
+```sh
+cd backend
+.venv/bin/python -m app.db.init_db
+```
+
+Database migrations use Alembic and the `DATABASE_URL` configured for the backend. Create a migration after adding SQLAlchemy models, then apply it:
+
+```sh
+cd backend
+.venv/bin/alembic revision --autogenerate -m "describe schema change"
+.venv/bin/alembic upgrade head
+```
+
+Import new model modules from `app/models/__init__.py` so Alembic can detect their metadata during autogeneration. Check the current migration revision with `.venv/bin/alembic current`. No initial migration is included because the backend has no business tables yet.
+
+Run backend tests from the repository root with:
+
+```sh
+cd backend
+.venv/bin/python -m pytest
+```
 
 ## Make commands
 
