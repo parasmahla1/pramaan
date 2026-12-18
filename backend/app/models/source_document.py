@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import CheckConstraint, DateTime, Text
+from sqlalchemy import CheckConstraint, DateTime, Index, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 class SourceDocument(UpdatedRecord, Base):
     __tablename__ = "source_documents"
     __table_args__ = (
+        Index("ix_source_documents_refresh", text("coalesce(last_crawled_at, created_at)")),
         CheckConstraint(
             "last_successful_crawl_at IS NULL OR "
             "(last_crawled_at IS NOT NULL AND last_successful_crawl_at <= last_crawled_at)",
@@ -37,6 +38,10 @@ class SourceDocument(UpdatedRecord, Base):
     )
     last_crawled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_successful_crawl_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    etag: Mapped[str | None] = mapped_column(Text)
+    last_modified: Mapped[str | None] = mapped_column(Text)
+    validator_url: Mapped[str | None] = mapped_column(Text)
 
     versions: Mapped[list[DocumentVersion]] = relationship(
         back_populates="source_document", passive_deletes="all",

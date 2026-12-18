@@ -24,7 +24,10 @@ class DocumentVersionRead(ReadSchema):
     id: UUID
     source_document_id: UUID
     version_number: int = Field(gt=0)
-    content_hash: str
+    content_hash: str | None
+    raw_sha256: str | None
+    raw_size: int | None
+    final_url: str | None
     processing_status: ProcessingStatus
     crawled_at: UTCDateTime
     published_at: UTCDateTime | None

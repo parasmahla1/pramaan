@@ -6,7 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     CheckConstraint, DateTime, ForeignKey, Index, Select, Text, UniqueConstraint,
-    func, select, text,
+    BigInteger, func, select, text,
 )
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
@@ -26,6 +26,19 @@ class DocumentVersion(CreatedRecord, Base):
         UniqueConstraint("source_document_id", "version_number"),
         CheckConstraint("version_number > 0", name="positive_version_number"),
         CheckConstraint("http_status BETWEEN 100 AND 599", name="http_status_range"),
+        CheckConstraint(
+            "((content_hash IS NULL AND extracted_text IS NULL AND extractor_version IS NULL) "
+            "OR (content_hash IS NOT NULL AND extracted_text IS NOT NULL AND extractor_version IS NOT NULL)) "
+            "AND (processing_status <> 'ready' OR extracted_text IS NOT NULL) "
+            "AND (extracted_text IS NOT NULL OR raw_sha256 IS NOT NULL)",
+            name="extraction_state",
+        ),
+        CheckConstraint(
+            "(raw_sha256 IS NULL AND raw_size IS NULL AND final_url IS NULL) OR "
+            "(raw_sha256 IS NOT NULL AND raw_sha256 ~ '^[0-9a-f]{64}$' AND raw_size > 0 "
+            "AND raw_size IS NOT NULL AND final_url IS NOT NULL AND storage_uri IS NOT NULL)",
+            name="raw_archive",
+        ),
         Index("ix_document_versions_source_hash", "source_document_id", "content_hash"),
         Index(
             "ix_document_versions_ready", "source_document_id", "version_number",
@@ -37,18 +50,23 @@ class DocumentVersion(CreatedRecord, Base):
         ForeignKey("source_documents.id", ondelete="RESTRICT")
     )
     version_number: Mapped[int]
-    content_hash: Mapped[str] = mapped_column(Text)
-    extracted_text: Mapped[str] = mapped_column(Text)
+    content_hash: Mapped[str | None] = mapped_column(Text)
+    extracted_text: Mapped[str | None] = mapped_column(Text)
     storage_uri: Mapped[str | None] = mapped_column(Text)
     http_status: Mapped[int | None]
     content_type: Mapped[str | None] = mapped_column(Text)
-    extractor_version: Mapped[str] = mapped_column(Text)
+    extractor_version: Mapped[str | None] = mapped_column(Text)
     processing_status: Mapped[ProcessingStatus] = mapped_column(
         enum_column(ProcessingStatus, "processing_status"),
         server_default=ProcessingStatus.PENDING,
     )
     crawled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    raw_sha256: Mapped[str | None] = mapped_column(Text)
+    raw_size: Mapped[int | None] = mapped_column(BigInteger)
+    final_url: Mapped[str | None] = mapped_column(Text)
+    canonical_hint: Mapped[str | None] = mapped_column(Text)
 
     source_document: Mapped[SourceDocument] = relationship(back_populates="versions")
     chunks: Mapped[list[DocumentChunk]] = relationship(

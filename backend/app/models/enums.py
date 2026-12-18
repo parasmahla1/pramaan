@@ -79,6 +79,7 @@ class CrawlStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    SKIPPED = "skipped"
 
 
 class CrawlErrorCode(StrEnum):

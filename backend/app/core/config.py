@@ -1,10 +1,9 @@
 from functools import lru_cache
-from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-BACKEND_DIR = Path(__file__).resolve().parents[2]
+from app.core.paths import BACKEND_DIR
 APP_VERSION = "0.1.0"
 
 

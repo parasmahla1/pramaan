@@ -6,6 +6,15 @@ Pramaan uses one PostgreSQL database. Alembic owns the schema, including pgvecto
 erDiagram
     SOURCE_DOCUMENTS ||--o{ DOCUMENT_VERSIONS : versions
     SOURCE_DOCUMENTS o|--o{ CRAWL_JOBS : schedules
+    SOURCE_DOCUMENTS ||--o{ URL_DISCOVERY_RECORDS : observed_as
+    CRAWL_JOBS ||--o{ CRAWL_ATTEMPTS : executes
+    DOCUMENT_VERSIONS o|--o{ CRAWL_ATTEMPTS : archives
+    DISCOVERY_FETCHES {
+        uuid id PK
+        text requested_url
+        text sha256
+        text storage_uri
+    }
     DOCUMENT_VERSIONS ||--o{ DOCUMENT_CHUNKS : contains
     DOCUMENT_VERSIONS ||--o{ FACT_EVIDENCE : anchors
     DOCUMENT_CHUNKS o|--o{ FACT_EVIDENCE : locates
@@ -44,13 +53,13 @@ Except for the claim-evidence association, each table has an `id uuid` primary k
 
 ## Versioning and search preparation
 
-A source row represents a canonical URL. Stage 4 must normalize URLs and assign authority by document using reviewed source configuration. Source availability can change independently of its snapshots. The last successful crawl and source publication date are separate observations.
+A source row represents a canonical URL. The ingestion service normalizes URLs and records where each URL was discovered. Source authority remains an optional per-document classification. Source availability can change independently of its snapshots. The last successful crawl and source publication date are separate observations.
 
-Create a document version once extracted text is available. Use `DocumentVersion.next_version_number()` within the same read-committed transaction as the insert. It locks the parent source row, flushes pending work and computes the next integer. The uniqueness constraint is the backstop for writers. Compare a candidate's normalized-content hash with the newest stored snapshot while holding that lock. Reuse the latest version for unchanged content and retry its processing if appropriate. An older matching hash can be a legitimate reversion and can be inserted as a new version. Hash computation and normalization are writer responsibilities. Record the extractor version and use immutable object references if archiving a source.
+The crawler locks the source row when comparing the latest version's raw SHA-256 and allocating the next version number. Scope, changes and archive references are documented in the [crawler architecture](crawler-architecture.md). Raw versions begin with null `content_hash`, `extracted_text` and `extractor_version`. These three fields can be written together once. Extracted text stays immutable after that write. The database rejects evidence or chunks that reference a raw-only version.
 
-The current snapshot is the highest-numbered `ready` version, queried with `DocumentVersion.current()`. Pending and failed snapshots do not advance it. Commit chunk writes and activation together. PostgreSQL makes that transaction visible atomically and prevents a ready snapshot from reverting to pending or failed. The schema permits chunks to be added to a version after activation. Writers should publish the full chunk set when enabling a version and use a new snapshot for corrections to source text or chunk boundaries.
+The latest successfully fetched snapshot is the greatest version number with archived raw metadata. The latest extracted snapshot is the greatest version number with non-null extracted text. The indexed snapshot is the greatest version with `processing_status = 'ready'`, queried with `DocumentVersion.current()`. `pending` with null text awaits extraction, and `pending` with text awaits indexing. `failed` plus text presence identifies the last completed phase. A ready snapshot cannot revert to pending or failed.
 
-Chunks have a stored `tsvector` using PostgreSQL's `simple` configuration on the heading and content. A GIN index prepares keyword lookup across languages without choosing language-specific stemming. The embedding model and dimension are pending. The placeholder column is unconstrained `vector` with nullable values. Every stored vector must have a model and version. Before semantic indexing, select a model revision and dimension, audit or backfill vectors, migrate the column to `vector(n)` or introduce model-specific storage, and choose a distance metric and index.
+Chunks have a stored `tsvector` using PostgreSQL's `simple` configuration and a GIN index. The embedding model and dimension are pending. Before semantic indexing, choose a model and fixed dimension, audit or backfill provisional vectors, and choose a distance metric and index.
 
 ## Facts, evidence and receipt history
 
@@ -70,6 +79,19 @@ Canonical URLs, opaque session identifiers, version and chunk ordering, fact ide
 
 Source versions, chunks, facts, fact versions, conflicts, and evidence references use restrictive deletion rules. The exact evidence record is retained while a receipt uses it. Deleting a source that has crawl jobs only nulls their source link. Explicit conversation deletion cascades through messages, receipts, claims and claim-evidence links, leaving shared facts and evidence available. Rows can be purged through deliberate administrative procedures under the future retention policy. Set expiry and redact message content, claim text and verification reasons before persistence. Treat session identifiers as private, and keep customer identifiers, credentials, signed archival URLs and bank account information out of this schema.
 
+## Ingestion fields
+
+| Table | Added fields and controls |
+| --- | --- |
+| `source_documents` | Nullable `etag text`, `last_modified text`, `validator_url text` for conditional GET. A coalesced crawl-time index supports refresh. |
+| `document_versions` | Nullable `raw_sha256 text`, `raw_size bigint`, `final_url text`, `canonical_hint text`. A raw snapshot requires a digest, size, final URL and archive reference. Extraction fields allow null together until populated. |
+| `crawl_jobs` | `priority integer`, `discovery_depth integer`, `retry_count integer`, nullable `worker_id uuid`, `lease_expires_at timestamptz`, `failure_category enum`. A partial unique index prevents duplicate active jobs. The running lease index supports recovery. |
+| `url_discovery_records` | Required source UUID FK, method, discovery resource URL, depth, category, priority, preferred flag and first/last observation timestamps. Optional parent URL, anchor, description, publisher lastmod and removal timestamp. Unique source/method/resource tuple. |
+| `discovery_fetches` | Method, requested and final URL, optional parent, HTTP status, MIME type, typed failure, digest, archive reference, byte size, Retry-After, duration and observation timestamp. Also stores added, removed and modified counts and whether the observation was complete. |
+| `crawl_attempts` | Required job UUID FK, per-job unique attempt number and start timestamp. Completion time, duration, final URL, HTTP status, Retry-After, typed failure/change, archive reference/size/reuse and document version FK can be null. |
+
+Ingestion observation and attempt FKs restrict deletion of their parent records. Discovery snapshots also retain the raw manifests needed for historical audits. `0004_ingestion` adds these structures without resetting existing data. The downgrade refuses to discard raw document version metadata when raw versions exist.
+
 ## Migration operations
 
-Run `python -m alembic upgrade head`, `python -m alembic current` and `python -m alembic check` from the backend environment. The first revision enables pgvector, the second creates the domain schema, and the third finalizes the history guards. The migration role needs privileges for extension creation or a DBA must provision pgvector beforehand in a schema visible on the connection search path. Domain downgrades remove application schema and data. Test them on a disposable database. The preceding extension revision deliberately retains pgvector on downgrade. See [Development setup](development-setup.md).
+Run `python -m alembic upgrade head`, `python -m alembic current` and `python -m alembic check` from the backend environment. The first revision enables pgvector, the second creates the domain schema, the third finalizes the history guards, and the fourth adds ingestion and raw version metadata. The migration role needs privileges for extension creation or a DBA must provision pgvector beforehand in a schema visible on the connection search path. Domain downgrades remove application schema and data. Test them on a disposable database. The preceding extension revision deliberately retains pgvector on downgrade. See [Development setup](development-setup.md).

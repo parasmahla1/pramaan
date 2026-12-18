@@ -39,7 +39,7 @@ def test_source_and_document_keys(db, document):
             "document_version_id": version.id, "chunk_index": chunk.chunk_index,
             "content": chunk.content, "content_hash": chunk.content_hash,
         }])
-    with rejected(db, "guard_document_versions_history"):
+    with rejected(db, "guard_completed_extraction"):
         version.extracted_text = "Overwritten text"
     with rejected(db, "guard_document_chunks_history"):
         chunk.content = "Overwritten chunk"

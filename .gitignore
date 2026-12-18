@@ -55,3 +55,6 @@ temp/
 # Coverage
 .coverage
 htmlcov/
+
+# Local raw ingestion archives
+/data/raw/

@@ -91,22 +91,40 @@ Vite prints the local URL (normally `http://localhost:5173`). On Windows, use th
 
 ## Database setup
 
-Start PostgreSQL, then apply the Alembic migrations.
+From the repository root, start PostgreSQL.
 
 ```sh
 docker compose up -d --wait db
+```
+
+If port `5432` is already in use, set `POSTGRES_PORT=15432` in the root `.env` and update the host and port in `backend/.env` to `127.0.0.1:15432`. Run the Compose command again. Once the database is healthy, apply the Alembic migrations from `backend`.
+
+```sh
 cd backend
-.venv/bin/python -m alembic upgrade head
+.venv/bin/python -m alembic upgrade head &&
 .venv/bin/python -m alembic current
 ```
 
 Compose publishes PostgreSQL to localhost on port `5432` by default and retains data in the `postgres_data` volume. Set `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, or `POSTGRES_PORT` in the root Compose environment and update `DATABASE_URL` in `backend/.env` to match. Alembic enables pgvector and creates the domain schema. On Windows, use `.venv\Scripts\python.exe` in place of `.venv/bin/python`.
 
+## Document ingestion
+
+After applying Alembic head, check `backend/.env.example` for crawler scope and budgets. From `backend`:
+
+```sh
+.venv/bin/python -m app.ingestion discover --source all --dry-run
+.venv/bin/python -m app.ingestion discover --source all
+.venv/bin/python -m app.ingestion status --inventory --limit 20
+CRAWLER_CONCURRENCY=1 .venv/bin/python -m app.ingestion crawl --limit 20
+```
+
+Run live discovery and crawling within your approved scope. The [crawler guide](docs/crawler-usage.md) covers configuration, refresh, retries and recovery. Read the [ingestion verification report](docs/ingestion-verification.md) for verification results.
+
 ## Tests
 
 From `backend`, run `.venv/bin/python -m pytest -q`. Set `TEST_DATABASE_URL` for the full PostgreSQL integration suite using the isolated setup in [Development setup](docs/development-setup.md). From `frontend`, run `npm run build` to verify TypeScript and the production build.
 
-See the [database schema](docs/database-schema.md), [Stages 1 and 2 audit](docs/stage-1-2-audit.md) and [Stage 3 completion report](docs/stage-3-completion.md).
+See the [database schema](docs/database-schema.md), [development environment audit](docs/development-environment-audit.md) and [database verification report](docs/database-verification.md).
 
 ## Make commands
 

@@ -1,6 +1,6 @@
-# Stage 3 completion
+# Database schema verification
 
-## A. Stage 1 and Stage 2 audit
+## Development environment and backend checks
 
 | Check | Status before | Correction | Final status |
 | --- | --- | --- | --- |
@@ -9,9 +9,9 @@
 | Database and migrations | Existing PostgreSQL was healthy on port 15432. No revisions existed. | Bound new Compose services to loopback, moved extension creation to Alembic, and anchored migration paths to the config file. | Fresh Compose and existing development databases upgraded to head. |
 | FastAPI health and testing | Five health tests passed with approved local socket access. | Added PostgreSQL constraints, migration and model tests plus Pydantic contract tests. | 33 tests passed. Live DB health returned 200 on connectivity and 503 on failure. |
 
-See the [detailed audit](stage-1-2-audit.md) for the command-level baseline and corrective actions.
+See the [development environment audit](development-environment-audit.md) for the command-level baseline and corrective actions.
 
-## B. Stage 3 deliverables
+## Domain schema and contracts
 
 - Twelve domain tables cover sources, document versions, chunks, facts, fact versions, evidence, conflicts, crawl jobs, conversations, messages, answer receipts and claims. A thirteenth table normalizes claim-to-evidence links.
 - PostgreSQL constraints and triggers enforce typed values, scoped identities, exact passages, immutable history, assistant-only receipt ownership and same-version evidence links. PostgreSQL stores financial values using exact `numeric`.
@@ -19,7 +19,7 @@ See the [detailed audit](stage-1-2-audit.md) for the command-level baseline and 
 - Pydantic v2 contracts validate typed values, UUIDs, timezone-aware timestamps and source coordinates. The [contract reference](data-contracts.md) lists all modules.
 - The [schema reference](database-schema.md) documents columns, keys, indexes, retention, versioning and provenance with a Mermaid ER diagram. The [architecture](architecture.md), [development setup](development-setup.md) and [README](../README.md) reflect the new workflow.
 
-## C. Verification
+## Verification results
 
 | Command or check | Actual result |
 | --- | --- |
@@ -33,12 +33,12 @@ See the [detailed audit](stage-1-2-audit.md) for the command-level baseline and 
 | PostgreSQL migration test | Clean upgrade, extension-only upgrade, isolated downgrade to base and re-upgrade all passed. pgvector remained installed on downgrade. |
 | `git diff --check`, `git diff --cached --name-only` and credential checks | No whitespace errors or staged files. Local environment files are ignored. |
 
-## D. Remaining decisions
+## Open design decisions
 
 The embedding model, dimension, distance metric and specialized vector indexes are deferred. The placeholder accepts unconstrained vectors with explicit model metadata. Choose fixed-dimensional storage and backfill existing embeddings before indexing. Source authority classifications, canonical identifiers, content normalization and hashing rules belong to the authorized ingestion workflow.
 
 The database guarantees passage containment and fact-version linkage. The future verification writer must validate that a passage supports the claim, require supporting evidence for verified claims, and commit each receipt and its claim links atomically. Retention durations, redaction and access policies for conversations and receipts also remain open. The Starlette health fixture emits a deprecation warning for its existing HTTP test client dependency.
 
-## E. Recommended Stage 4
+## Document ingestion
 
-Implement controlled source registration and ingestion with an approved URL inventory, canonicalization, per-document authority, crawl-job tracking and synthetic HTML/PDF fixture tests. Extract and normalize source text, compare hashes under the source row lock, write new snapshots and chunk coordinates transactionally, and verify that unchanged sources, edits, reversions and temporary failures preserve earlier evidence.
+The crawler uses the source and version tables described here. See the [crawler architecture](crawler-architecture.md) for raw archival, content hashes, and how refreshes preserve earlier versions.

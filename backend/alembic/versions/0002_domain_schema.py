@@ -1,4 +1,4 @@
-"""create stage 3 domain schema
+"""Create the domain schema.
 
 Revision ID: 0002_domain_schema
 Revises: 0001_enable_vector
