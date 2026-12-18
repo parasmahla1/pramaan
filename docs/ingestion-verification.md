@@ -1,5 +1,7 @@
 # Document ingestion verification
 
+> **Crawler access update:** The database and crawler changed after this historical verification was written. See the [crawler access readiness report](crawler-access-readiness.md) for the current queue, migration, access-denial evidence and verification results. The live results below describe an earlier run and are not the current database state.
+
 ## Environment and regression audit
 
 The starting tree was clean at `c35d744`. No applicable AGENTS.md was present. The audit covered setup and architecture docs, environment examples, migration history, model relationships, and PostgreSQL session handling.
@@ -26,14 +28,14 @@ The starting tree was clean at `c35d744`. No applicable AGENTS.md was present. T
 
 | Command | Result |
 | --- | --- |
-| `TEST_DATABASE_URL=… python -m pytest -q --tb=short` | 84 passed, zero failed or skipped. The existing Starlette HTTP client deprecation warning remains. |
+| `TEST_DATABASE_URL=… python -m pytest -q --tb=short` | Historical baseline: 84 passed. The existing Starlette HTTP client deprecation warning remains. |
 | Controlled website integration test | Passed overlapping discovery providers, nested sitemap cycles and limits, restricted paths, missing discovery resources, recursive discovery, PDF and HTML archival, HTTP 304, duplicate bytes and A → B → A reversion. |
 | `python -m pip check`, `npm run build`, `docker compose config --quiet` | Passed. |
-| `alembic current`, `alembic upgrade head`, `alembic check` | Isolated databases reached `0004_ingestion`. No pending operations were detected. |
+| `alembic current`, `alembic upgrade head`, `alembic check` | Historical baseline: isolated databases reached `0004_ingestion`. No pending operations were detected. |
 | `python -m app.ingestion --help` and CLI smoke tests | Passed argument parsing and local status, discovery, bounded crawl and inventory inspection. |
 | `git diff --check` and `git check-ignore data/raw/html/example.html .env backend/.env frontend/.env` | Passed. Archive files and environment files are ignored. |
 
-## Controlled live results
+## Historical controlled live results
 
 The authorized, conservative run used `discover --source all` and then `crawl --limit 2` with concurrency 1 and a two-second minimum interval. The first discovery stopped at robots because a substring matcher selected an unrelated agent group. The corrected parser and regression case use exact case-insensitive product-token matching. Discovery then ran with the same user agent. [Robots Exclusion Protocol](https://www.rfc-editor.org/rfc/rfc9309.html#section-2.2.1)
 
@@ -49,7 +51,7 @@ The authorized, conservative run used `discover --source all` and then `crawl --
 | Document versions and changes | Zero new, changed or unchanged live document versions. |
 | Remaining queue | 53 jobs after the probe. Broader batch and live re-fetch were not executed. |
 
-The two page denials and the sitemap denials ended live validation below the proposed 20-request batch. The controlled PostgreSQL fixture verified HTML/PDF archival, conditional re-fetches and all change scenarios. Local reports are in the Git-ignored `data/raw/reports/` directory. `au-live-inventory.json` contains the complete approved inventory and `au-live-failed-jobs.json` records the page denials.
+The two page denials and sitemap denials ended that historical live validation below the proposed 20-request batch. The older 53-job remainder and two page denials in this report are stale snapshots; the current configured database contains 55 failed jobs and zero queued jobs. The controlled PostgreSQL fixture verified HTML/PDF archival, conditional re-fetches and all change scenarios. Local reports are in the Git-ignored `data/raw/reports/` directory. `au-live-inventory.json` contains the historical approved inventory and `au-live-failed-jobs.json` records historical page denials.
 
 ## Security review
 

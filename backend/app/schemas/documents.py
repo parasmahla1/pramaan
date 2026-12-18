@@ -28,8 +28,11 @@ class DocumentVersionRead(ReadSchema):
     raw_sha256: str | None
     raw_size: int | None
     final_url: str | None
+    acquisition_method: str
+    acquired_at: UTCDateTime
+    acquisition_source_url: str | None
     processing_status: ProcessingStatus
-    crawled_at: UTCDateTime
+    crawled_at: UTCDateTime | None
     published_at: UTCDateTime | None
     created_at: UTCDateTime
 

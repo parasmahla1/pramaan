@@ -5,6 +5,7 @@ import json
 import logging
 import signal
 import sys
+from pathlib import Path
 
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
@@ -12,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.ingestion.config import CrawlerSettings
 from app.ingestion.fetcher import Fetcher
+from app.ingestion.importer import import_authorized_file
 from app.ingestion.policy import URLRejected
 from app.ingestion.repository import Repository, RunAlreadyActive
 from app.ingestion.service import Ingestion
@@ -48,6 +50,24 @@ def parser() -> argparse.ArgumentParser:
     status.add_argument("--job-status", type=CrawlStatus, choices=list(CrawlStatus))
     status.add_argument("--limit", type=positive, default=20)
     status.add_argument("--offset", type=int, default=0)
+    status.add_argument("--readiness", action="store_true", help="include the ingestion readiness report")
+    access_resume = commands.add_parser(
+        "resume-access", help="resume a paused host after authorized access is confirmed"
+    )
+    access_resume.add_argument("--host", required=True, help="exact allowlisted host to resume")
+    access_resume.add_argument(
+        "--confirm-authorized", action="store_true", required=True,
+        help="confirm the organizer has authorized document access",
+    )
+    file_import = commands.add_parser(
+        "import-file", help="import an approved local HTML or PDF snapshot without crawling"
+    )
+    file_import.add_argument("--file", type=Path, required=True)
+    file_import.add_argument("--source-url", required=True, help="official source URL for provenance")
+    file_import.add_argument(
+        "--confirm-authorized", action="store_true", required=True,
+        help="confirm the local content was supplied for authorized ingestion",
+    )
     for command in (discover, crawl, resume, refresh, retry):
         command.add_argument("--dry-run", action="store_true")
     return root
@@ -59,9 +79,42 @@ async def run(args: argparse.Namespace, settings: CrawlerSettings, repository: R
     if command == "status":
         return {
             **repository.status(),
+            **({"readiness": repository.readiness_report()} if args.readiness else {}),
             **({"inventory": repository.inventory(limit, args.offset)} if args.inventory else {}),
             **({"job_records": repository.job_inventory(limit, args.offset, args.job_status)}
                if args.jobs or args.job_status is not None else {}),
+        }
+    if command == "resume-access":
+        from app.ingestion.policy import normalize_host
+
+        host = normalize_host(args.host)
+        if host not in settings.allowed_domains:
+            raise ValueError("host must exactly match CRAWLER_ALLOWED_DOMAINS")
+        with repository.network_run():
+            requeued = repository.resume_access(host, authorized=args.confirm_authorized)
+        return {"host": host, "resumed": True, "denied_jobs_requeued": requeued}
+    if command == "import-file":
+        with repository.network_run():
+            result = import_authorized_file(
+                settings,
+                repository,
+                LocalRawStorage(settings.storage_path),
+                args.file,
+                args.source_url,
+            )
+        return {
+            "ingestion_method": "authorized_file_import",
+            "source_id": result.source_id,
+            "version_id": result.version_id,
+            "version_number": result.version_number,
+            "source_url": result.source_url,
+            "content_type": result.content_type,
+            "sha256": result.sha256,
+            "size": result.size,
+            "archive": result.archive,
+            "archive_reused": result.archive_reused,
+            "acquired_at": result.acquired_at,
+            "live_crawl_succeeded": False,
         }
     if command == "retry-failed":
         return {"scheduled" if not args.dry_run else "eligible": repository.schedule_failed(limit, dry_run=args.dry_run)}
@@ -126,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
         repository = Repository(SessionLocal, retries=settings.max_retries, lease_seconds=settings.lease_seconds)
         result = asyncio.run(_run_until_shutdown(args, settings, repository))
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        if result.get("access_paused_jobs") and not result.get("page_requests"):
+            return 1
         if result.get("sources") and all(entry["failure"] for entry in result["sources"].values()):
             return 1
         if result.get("outcomes") and not result["outcomes"].get("succeeded") and result.get("failure_reasons"):

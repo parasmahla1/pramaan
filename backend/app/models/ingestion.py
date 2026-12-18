@@ -1,7 +1,8 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -39,6 +40,13 @@ class DiscoveryFetch(CreatedRecord, Base):
     method: Mapped[DiscoveryMethod] = mapped_column(enum_column(DiscoveryMethod, "method"))
     requested_url: Mapped[str] = mapped_column(Text)
     final_url: Mapped[str] = mapped_column(Text)
+    normalized_url: Mapped[str | None] = mapped_column(Text)
+    request_method: Mapped[str] = mapped_column(String(8), default="GET", server_default="GET")
+    redirected: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    response_headers: Mapped[dict[str, str]] = mapped_column(
+        JSONB, default=dict, server_default="{}"
+    )
+    response_message: Mapped[str | None] = mapped_column(Text)
     parent_url: Mapped[str | None] = mapped_column(Text)
     http_status: Mapped[int | None]
     content_type: Mapped[str | None] = mapped_column(Text)
@@ -62,6 +70,16 @@ class CrawlAttempt(CreatedRecord, Base):
     crawl_job_id: Mapped[UUID] = mapped_column(ForeignKey("crawl_jobs.id", ondelete="RESTRICT"))
     number: Mapped[int]
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    requested_url: Mapped[str | None] = mapped_column(Text)
+    normalized_url: Mapped[str | None] = mapped_column(Text)
+    request_method: Mapped[str] = mapped_column(String(8), default="GET", server_default="GET")
+    redirected: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    response_headers: Mapped[dict[str, str]] = mapped_column(
+        JSONB, default=dict, server_default="{}"
+    )
+    content_type: Mapped[str | None] = mapped_column(Text)
+    response_message: Mapped[str | None] = mapped_column(Text)
+    failure_message: Mapped[str | None] = mapped_column(Text)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     duration_ms: Mapped[int | None]
     http_status: Mapped[int | None]

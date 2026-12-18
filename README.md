@@ -109,16 +109,22 @@ Compose publishes PostgreSQL to localhost on port `5432` by default and retains 
 
 ## Document ingestion
 
-After applying Alembic head, check `backend/.env.example` for crawler scope and budgets. From `backend`:
+After applying Alembic head, check `backend/.env.example` for crawler scope and budgets. Use discovery-only commands to inspect source metadata; do not start a document crawl when an access-denied host is paused or authorization is unresolved. From `backend`:
 
 ```sh
 .venv/bin/python -m app.ingestion discover --source all --dry-run
-.venv/bin/python -m app.ingestion discover --source all
-.venv/bin/python -m app.ingestion status --inventory --limit 20
-CRAWLER_CONCURRENCY=1 .venv/bin/python -m app.ingestion crawl --limit 20
+.venv/bin/python -m app.ingestion status --readiness
 ```
 
-Run live discovery and crawling within your approved scope. The [crawler guide](docs/crawler-usage.md) covers configuration, refresh, retries and recovery. Read the [ingestion verification report](docs/ingestion-verification.md) for verification results.
+Only resume a paused host after the organizer confirms an approved access path. A supplied official HTML/PDF snapshot can be recorded without labeling it as a live crawl:
+
+```sh
+.venv/bin/python -m app.ingestion resume-access --host www.au.bank.in --confirm-authorized
+.venv/bin/python -m app.ingestion import-file --file /path/to/approved.html \
+  --source-url https://www.au.bank.in/approved/source --confirm-authorized
+```
+
+See the [crawler guide](docs/crawler-usage.md), [crawler access readiness report](docs/crawler-access-readiness.md), and [historical ingestion verification report](docs/ingestion-verification.md).
 
 ## Tests
 

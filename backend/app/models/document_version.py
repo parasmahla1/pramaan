@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import (
-    CheckConstraint, DateTime, ForeignKey, Index, Select, Text, UniqueConstraint,
+    CheckConstraint, DateTime, ForeignKey, Index, Select, String, Text, UniqueConstraint,
     BigInteger, func, select, text,
 )
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
@@ -25,6 +25,10 @@ class DocumentVersion(CreatedRecord, Base):
     __table_args__ = (
         UniqueConstraint("source_document_id", "version_number"),
         CheckConstraint("version_number > 0", name="positive_version_number"),
+        CheckConstraint(
+            "acquisition_method IN ('live_crawl', 'authorized_file_import')",
+            name="acquisition_method",
+        ),
         CheckConstraint("http_status BETWEEN 100 AND 599", name="http_status_range"),
         CheckConstraint(
             "((content_hash IS NULL AND extracted_text IS NULL AND extractor_version IS NULL) "
@@ -60,7 +64,12 @@ class DocumentVersion(CreatedRecord, Base):
         enum_column(ProcessingStatus, "processing_status"),
         server_default=ProcessingStatus.PENDING,
     )
-    crawled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    crawled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acquisition_method: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default="live_crawl"
+    )
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    acquisition_source_url: Mapped[str | None] = mapped_column(Text)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     raw_sha256: Mapped[str | None] = mapped_column(Text)

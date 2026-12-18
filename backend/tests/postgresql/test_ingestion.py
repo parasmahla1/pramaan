@@ -163,7 +163,8 @@ def website():
       <a href="/savings">Savings</a><a href="/card">Credit card</a>
       <a href="/cycle">Cycle</a><a href="/restricted">Restricted</a>
       <a href="https://external.example/rejected">External</a>
-      <a href="/redirect">Redirect</a><a href="/rate-limit">Rate limited</a>
+      <a href="/redirect">Redirect</a>
+      <a href="/missing-document">Missing document</a>
     </body></html>"""
     llms = b"""## Preferred references
     - [Savings Account](/savings) - Test description
@@ -178,11 +179,12 @@ def website():
           <sitemap><loc>/sitemap.xml</loc></sitemap><sitemap><loc>/nested.xml</loc></sitemap>
           <sitemap><loc>/blog-sitemap.xml</loc></sitemap></sitemapindex>"""),
         "/nested.xml": ("application/xml", b"<sitemapindex><sitemap><loc>/sitemap-index.xml</loc></sitemap><sitemap><loc>/sitemap.xml</loc></sitemap><sitemap><loc>/too-deep.xml</loc></sitemap></sitemapindex>"),
-        "/sitemap.xml": ("application/xml", b"<urlset><url><loc>/savings</loc><lastmod>2026-12-01</lastmod></url><url><loc>/duplicate</loc></url><url><loc/></url><url><loc>https://evil.example/</loc></url></urlset>"),
+        "/sitemap.xml": ("application/xml", b"<urlset><url><loc>/savings</loc><lastmod>2026-12-01</lastmod></url><url><loc>/duplicate</loc></url><url><loc>/missing-document</loc></url><url><loc/></url><url><loc>https://evil.example/</loc></url></urlset>"),
         "/blog-sitemap.xml": ("application/xml", b"<urlset><url><loc>/blog/article</loc></url></urlset>"),
         "/": ("text/html", homepage),
         "/savings": ("text/html", b"""<!doctype html><html><base href="/savings/">
           <a href="detail">Details</a><a href="eligibility">Eligibility</a><a href="/fees.pdf">Fees</a>
+          <a href="/redirect">Redirect</a><a href="/missing-document">Missing document</a>
           <link rel="canonical" href="https://outside.example/wrong">
         </html>"""),
         "/card": ("text/html", b"<!doctype html><html><a href='/terms'>Terms</a></html>"),
@@ -193,8 +195,11 @@ def website():
         "/terms": ("text/html", b"<!doctype html><html>Fixture terms</html>"),
         "/savings/detail": ("text/html", b"<!doctype html><html>Fixture detail</html>"),
         "/savings/eligibility": ("text/html", b"<!doctype html><html>Fixture eligibility</html>"),
+        "/denied": ("text/html", b"<!doctype html><html>Authorized fixture content</html>"),
+        "/pending": ("text/html", b"<!doctype html><html>Pending fixture content</html>"),
     }
     requests = []
+    denied = {"enabled": True}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -203,6 +208,19 @@ def website():
         def do_GET(self):
             path = urlsplit(self.path).path
             requests.append(path)
+            if path == "/denied" and denied["enabled"]:
+                body = (
+                    b"<!doctype html><html><title>Access denied</title>"
+                    b"<p>Request blocked. token=fixture-secret-value</p></html>"
+                )
+                self.send_response(403)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Request-ID", "synthetic-denial-id")
+                self.send_header("Set-Cookie", "must-not-be-persisted=secret")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path == "/rate-limit":
                 self.send_response(429)
                 self.send_header("Retry-After", "1")
@@ -232,7 +250,7 @@ def website():
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield server.server_port, pages, requests
+            yield server.server_port, pages, requests, denied
         finally:
             server.shutdown()
             thread.join(timeout=5)
@@ -261,7 +279,8 @@ def test_controlled_website_discovery_and_version_history(
 ):
     from alembic import command
 
-    port, pages, requests = website
+    port, pages, requests, denied_state = website
+    assert denied_state["enabled"] is True
     settings = CrawlerSettings(
         allowed_domains=["fixture.example"], seed_urls=["https://fixture.example/"],
         llms_txt_url="https://fixture.example/llms.txt",
@@ -289,7 +308,8 @@ def test_controlled_website_discovery_and_version_history(
                 assert requests.count("/sitemap.xml") == 1
 
                 crawl = await ingestion.crawl(100)
-                assert crawl["outcomes"]["succeeded"] >= 8
+                assert "/redirect" in requests and "/terms" in requests
+                assert "/missing-document" in requests
                 assert "/restricted" not in requests
                 assert "/savings/detail" in requests
                 assert "/savings/eligibility" in requests
@@ -315,6 +335,16 @@ def test_controlled_website_discovery_and_version_history(
                 assert fallback["sitemaps"] == 4
 
         asyncio.run(run())
+        rate_limit_url = "https://fixture.example/rate-limit"
+
+        async def run_rate_limit():
+            async with Fetcher(settings, transport=FixtureTransport(port)) as fetcher:
+                return await fetcher.fetch(rate_limit_url)
+
+        rate_limited = asyncio.run(run_rate_limit())
+        assert rate_limited.failure == Failure.HTTP_RETRY
+        assert rate_limited.status == 429
+        assert "/rate-limit" in requests
         with repo.sessions() as session:
             savings_doc = session.scalar(select(SourceDocument).where(SourceDocument.canonical_url == "https://fixture.example/savings"))
             versions = session.scalars(select(DocumentVersion).where(
@@ -330,6 +360,12 @@ def test_controlled_website_discovery_and_version_history(
                 CrawlJob.source_document_id == savings_doc.id,
             )).all()
             assert any(attempt.http_status == 304 for attempt in attempts)
+            assert session.scalar(select(func.count()).select_from(CrawlAttempt).where(
+                CrawlAttempt.http_status == 404,
+            )) >= 1
+            assert session.scalar(select(func.count()).select_from(CrawlAttempt).where(
+                CrawlAttempt.redirected.is_(True),
+            )) >= 1
             assert savings_doc.etag
             observations = session.scalars(select(URLDiscoveryRecord).where(
                 URLDiscoveryRecord.source_document_id == savings_doc.id,
@@ -342,6 +378,245 @@ def test_controlled_website_discovery_and_version_history(
             assert session.scalar(select(func.count()).select_from(DocumentVersion).join(SourceDocument).where(
                 SourceDocument.document_type == "pdf",
             )) == 1
+            pdf_source = session.scalar(select(SourceDocument).where(
+                SourceDocument.canonical_url == "https://fixture.example/fees.pdf",
+            ))
+            pdf_version = session.scalar(select(DocumentVersion).where(
+                DocumentVersion.source_document_id == pdf_source.id,
+            ))
+            assert pdf_version.raw_sha256 == sha256(pages["/fees.pdf"][1]).hexdigest()
+            assert storage.read(pdf_version.storage_uri) == pages["/fees.pdf"][1]
+            redirect_source = session.scalar(select(SourceDocument).where(
+                SourceDocument.canonical_url == "https://fixture.example/redirect",
+            ))
+            redirect_attempt = session.scalar(select(CrawlAttempt).join(CrawlJob).where(
+                CrawlJob.source_document_id == redirect_source.id,
+                CrawlAttempt.redirected.is_(True),
+            ))
+            assert redirect_attempt.final_url == "https://fixture.example/terms"
         assert repo.status()["versions"]["extracted"] == 0
         assert repo.status()["deduplicated_page_downloads"] >= 2
         assert repo.inventory(2, 0)
+
+
+def test_access_denial_pauses_queue_and_requires_authorized_resume(
+    temporary_database, migration_config, tmp_path, website,
+):
+    from alembic import command
+    from sqlalchemy import select
+
+    from app.models import CrawlerHostControl
+
+    port, pages, requests, denied = website
+    assert pages["/denied"][0] == "text/html"
+    settings = CrawlerSettings(
+        allowed_domains=["fixture.example"], seed_urls=["https://fixture.example/"],
+        sitemap_enabled=False, llms_txt_enabled=False, concurrency=1,
+        min_request_interval_seconds=0.1, request_timeout_seconds=5,
+        storage_path=tmp_path,
+    )
+
+    with temporary_database() as engine:
+        with engine.connect() as connection:
+            command.upgrade(migration_config(connection), "head")
+        repo = repository(engine)
+        denied_url = "https://fixture.example/denied"
+        pending_url = "https://fixture.example/pending"
+        repo.observe(DiscoveryMethod.SEED, denied_url, [
+            DiscoveredURL(denied_url, denied_url, denied_url, DiscoveryMethod.SEED, 0, "general", 100),
+        ])
+        repo.observe(DiscoveryMethod.SEED, pending_url, [
+            DiscoveredURL(pending_url, pending_url, pending_url, DiscoveryMethod.SEED, 0, "general", 10),
+        ])
+        storage = LocalRawStorage(tmp_path)
+
+        async def run_denied_batch():
+            async with Fetcher(settings, transport=FixtureTransport(port)) as fetcher:
+                ingestion = Ingestion(settings, repo, storage, fetcher)
+                report = await ingestion.crawl(5)
+                return report
+
+        report = asyncio.run(run_denied_batch())
+        assert report["failure_reasons"] == {"access_denied": 1}
+        assert report["queue_size"] == 1
+        assert requests.count("/denied") == 1
+        assert "/pending" not in requests
+
+        with repo.sessions() as session:
+            control = session.get(CrawlerHostControl, "fixture.example")
+            assert control is not None and control.is_paused
+            denied_source = session.scalar(select(SourceDocument).where(
+                SourceDocument.canonical_url == denied_url,
+            ))
+            failed_job = session.scalar(select(CrawlJob).where(
+                CrawlJob.source_document_id == denied_source.id,
+                CrawlJob.failure_category == Failure.HTTP_DENIED,
+            ))
+            attempt = session.scalar(select(CrawlAttempt).where(
+                CrawlAttempt.crawl_job_id == failed_job.id,
+            ))
+            assert failed_job.status == "failed"
+            assert "administrator confirmation" in failed_job.failure_message
+            assert attempt.request_method == "GET"
+            assert attempt.normalized_url == denied_url
+            assert attempt.final_url == denied_url
+            assert attempt.redirected is False
+            assert attempt.http_status == 403
+            assert attempt.content_type == "text/html"
+            assert attempt.response_headers["x-request-id"] == "synthetic-denial-id"
+            assert "set-cookie" not in attempt.response_headers
+            assert "fixture-secret-value" not in attempt.response_message
+            assert session.scalar(select(func.count()).select_from(DocumentVersion)) == 0
+        readiness = repo.readiness_report()
+        assert readiness["discovered_url_count"] == 2
+        assert readiness["pending_jobs"] == 1
+        assert readiness["successful_fetch_count"] == 0
+        assert readiness["access_denied_count"] == 1
+        assert readiness["archived_document_count"] == 0
+        assert readiness["version_count"] == 0
+        assert readiness["affected_hosts"] == [{
+            "host": "fixture.example", "access_denied_count": 1,
+        }]
+
+        before_paused_run = len(requests)
+
+        async def run_while_paused():
+            async with Fetcher(settings, transport=FixtureTransport(port)) as fetcher:
+                ingestion = Ingestion(settings, repo, storage, fetcher)
+                await ingestion.load_host_pauses()
+                return await ingestion.crawl(1)
+
+        paused_report = asyncio.run(run_while_paused())
+        assert paused_report["page_requests"] == 0
+        assert paused_report["queue_size"] == 1
+        assert paused_report["access_paused_jobs"] == {"fixture.example": 1}
+        assert len(requests) == before_paused_run
+
+        with pytest.raises(ValueError, match="administrator confirmation"):
+            repo.resume_access("fixture.example", authorized=False)
+        denied["enabled"] = False
+        assert repo.resume_access("fixture.example", authorized=True) == 1
+        assert repo.paused_access_hosts() == []
+
+        async def run_authorized_retry():
+            async with Fetcher(settings, transport=FixtureTransport(port)) as fetcher:
+                ingestion = Ingestion(settings, repo, storage, fetcher)
+                await ingestion.load_host_pauses()
+                return await ingestion.crawl(1, denied_url)
+
+        recovered = asyncio.run(run_authorized_retry())
+        assert recovered["outcomes"] == {"succeeded": 1}
+        assert requests.count("/denied") == 2
+        assert "/pending" not in requests
+        with repo.sessions() as session:
+            source = session.scalar(select(SourceDocument).where(
+                SourceDocument.canonical_url == denied_url,
+            ))
+            versions = session.scalars(select(DocumentVersion).where(
+                DocumentVersion.source_document_id == source.id,
+            )).all()
+            jobs = session.scalars(select(CrawlJob).where(
+                CrawlJob.source_document_id == source.id,
+            ).order_by(CrawlJob.created_at)).all()
+            assert len(versions) == 1
+            assert versions[0].acquisition_method == "live_crawl"
+            assert len(jobs) == 2
+            assert jobs[0].status == "failed"
+            assert jobs[1].status == "succeeded"
+            assert session.scalar(select(func.count()).select_from(CrawlJob).where(
+                CrawlJob.status == "queued",
+            )) == 1
+
+
+def test_authorized_file_import_records_provenance_without_live_crawl(
+    temporary_database, migration_config, tmp_path,
+):
+    from alembic import command
+    from sqlalchemy import select
+
+    from app.ingestion.importer import import_authorized_file
+    from app.models import CrawlJob
+
+    settings = CrawlerSettings(
+        allowed_domains=["fixture.example"], seed_urls=["https://fixture.example/"],
+        sitemap_enabled=False, llms_txt_enabled=False, storage_path=tmp_path,
+    )
+    source_url = "https://fixture.example/disclosures/official.html"
+    local_file = tmp_path / "official.html"
+    content = b"<!doctype html><html><body>Approved local snapshot</body></html>"
+    local_file.write_bytes(content)
+
+    with temporary_database() as engine:
+        with engine.connect() as connection:
+            command.upgrade(migration_config(connection), "head")
+        repo = repository(engine)
+        storage = LocalRawStorage(tmp_path / "archive")
+        first = import_authorized_file(settings, repo, storage, local_file, source_url)
+        second = import_authorized_file(settings, repo, storage, local_file, source_url)
+        invalid_pdf = tmp_path / "not-a-pdf.pdf"
+        invalid_pdf.write_bytes(content)
+        with pytest.raises(ValueError, match="bytes do not match"):
+            import_authorized_file(
+                settings, repo, storage, invalid_pdf,
+                "https://fixture.example/disclosures/not-a-pdf.pdf",
+            )
+
+        assert first.source_id == second.source_id
+        assert first.version_id == second.version_id
+        assert first.version_number == second.version_number == 1
+        assert first.acquired_at == second.acquired_at
+        assert first.sha256 == second.sha256 == sha256(content).hexdigest()
+        assert storage.read(first.archive) == content
+        with repo.sessions() as session:
+            source = session.get(SourceDocument, first.source_id)
+            versions = session.scalars(select(DocumentVersion).where(
+                DocumentVersion.source_document_id == first.source_id,
+            ).order_by(DocumentVersion.version_number)).all()
+            assert source.canonical_url == source_url
+            assert source.original_url == source_url
+            assert source.status == "discovered"
+            assert len(versions) == 1
+            assert all(item.http_status is None and item.crawled_at is None for item in versions)
+            assert all(item.acquisition_method == "authorized_file_import" for item in versions)
+            assert all(item.acquisition_source_url == source_url for item in versions)
+            assert all(item.raw_sha256 == first.sha256 for item in versions)
+            assert session.scalar(select(func.count()).select_from(CrawlJob)) == 0
+
+        # Older installations may have retained a validator alongside a local import.
+        with repo.sessions.begin() as session:
+            source = session.get(SourceDocument, first.source_id)
+            source.validator_url = source_url
+            source.etag = '"old-live-version"'
+        source_id = register(repo, source_url)
+        claim = repo.claim(source_id)
+        assert claim.validators.etag is None
+        response = FetchResult(source_url, source_url, 304, 10, utcnow())
+        outcome = repo.complete(claim, response, None)
+        assert outcome.failure == Failure.INVALID_304 and outcome.version_id is None
+
+
+def test_redirect_denial_pauses_actual_host_and_preserves_waiting_jobs(migrated_engine):
+    repo = repository(migrated_engine)
+    redirected = register(repo, "https://redirect-a.example/go")
+    waiting = register(repo, "https://redirect-a.example/another")
+    unrelated = register(repo, "https://redirect-a.example/allowed")
+    blocked = register(repo, "https://redirect-b.example/pending")
+    result_url = "https://redirect-b.example/restricted"
+    claim = repo.claim(redirected)
+    assert repo.complete(claim, FetchResult(
+        claim.url, result_url, 403, 10, utcnow(), failure=Failure.HTTP_DENIED, redirected=True,
+    ), None).outcome == "failed"
+    assert "redirect-b.example" in repo.paused_access_hosts()
+    assert "redirect-a.example" not in repo.paused_access_hosts()
+    assert repo.claim(blocked) is None
+    assert repo.claim(unrelated) is not None
+
+    claim = repo.claim(waiting)
+    assert repo.complete(claim, FetchResult(
+        claim.url, result_url, None, 10, utcnow(), failure=Failure.HTTP_DENIED, redirected=True,
+    ), None).outcome == "queued"
+    assert repo.claim(waiting) is None
+    assert repo.paused_queued_access_jobs(waiting) == {"redirect-b.example": 1}
+    assert repo.resume_access("redirect-b.example", authorized=True) == 1
+    assert repo.claim(waiting) is not None
+    assert repo.claim(redirected) is not None

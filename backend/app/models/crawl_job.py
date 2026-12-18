@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Uuid, func, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Text, Uuid, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -66,5 +66,6 @@ class CrawlJob(UpdatedRecord, Base):
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     worker_id: Mapped[UUID | None] = mapped_column(Uuid)
     failure_category: Mapped[Failure | None] = mapped_column(enum_column(Failure, "failure_category"))
+    failure_message: Mapped[str | None] = mapped_column(Text)
 
     source_document: Mapped[SourceDocument | None] = relationship(back_populates="crawl_jobs")

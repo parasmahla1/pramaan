@@ -1,6 +1,7 @@
 """Bounded HTTP transport. Every real socket dials an already vetted IP."""
 import asyncio
 import hashlib
+import html
 import ipaddress
 import re
 import socket
@@ -23,11 +24,24 @@ from app.ingestion.contracts import ContentKind, Failure, FetchResult, Validator
 from app.ingestion.policy import CrawlPolicy, URLRejected
 from app.ingestion.robots import RobotsRules, rules_from_response
 
+ACCEPT_TYPES = {
+    "page": "text/html, application/xhtml+xml, application/pdf, application/octet-stream;q=0.5",
+    "sitemap": "application/xml, text/xml, text/plain;q=0.5, application/octet-stream;q=0.5",
+    "llms_txt": "text/plain, text/markdown, text/x-markdown",
+    "robots": "text/plain",
+}
+ACCESS_PAUSED_MESSAGE = "Host paused after an access-denied response; administrator confirmation required."
+
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 HTML_START = re.compile(rb"^(?:\s|<!--.*?-->)*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)", re.I | re.S)
 NAT64_RANGES = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
 ETAG = re.compile(r'(?:W/)?"[!#-~]*"')
+DIAGNOSTIC_HEADERS = frozenset({
+    "content-type", "date", "server", "via", "retry-after", "x-cache", "x-cache-hits",
+    "x-served-by", "x-request-id", "x-correlation-id", "cf-ray", "x-amz-cf-id",
+    "x-amz-cf-pop", "x-akamai-request-id", "akamai-grn", "x-sucuri-id", "x-azure-ref",
+})
 
 
 class DestinationBlocked(httpcore.ConnectError):
@@ -98,7 +112,7 @@ class RefuseCookies(DefaultCookiePolicy):
 
 def public_transport(policy: CrawlPolicy, concurrency: int) -> httpx.AsyncHTTPTransport:
     transport = httpx.AsyncHTTPTransport(
-        trust_env=False, limits=httpx.Limits(
+        verify=True, trust_env=False, limits=httpx.Limits(
             max_connections=concurrency, max_keepalive_connections=concurrency
         ),
     )
@@ -114,7 +128,7 @@ class Budget:
     consumed: int = 0
 
     def take(self) -> bool:
-        if not self.remaining:
+        if self.remaining <= 0:
             return False
         self.consumed += 1
         return True
@@ -166,6 +180,57 @@ def classify(mime: str, body: bytes, purpose: str) -> ContentKind | None:
     return None
 
 
+def _safe_response_headers(headers: httpx.Headers) -> dict[str, str]:
+    safe: dict[str, str] = {}
+    for name in DIAGNOSTIC_HEADERS:
+        value = headers.get(name)
+        if value:
+            clean = "".join(char for char in value if char.isprintable())[:256]
+            if clean:
+                safe[name] = clean
+    return safe
+
+
+def _sanitize_denial_message(body: bytes, content_type: str) -> str | None:
+    if not body or not (
+        content_type.startswith(("text/", "application/json", "application/problem+json"))
+    ):
+        return None
+    text = body[:4096].decode("utf-8", errors="replace")
+    for _ in range(2):
+        text = html.unescape(text)
+        text = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", text)
+        text = re.sub(r"<[^>]*>", " ", text)
+        text = re.sub(r"<[^>]*$", " ", text)
+    # Persist only recognized diagnostic phrases. Arbitrary error pages can
+    # include identifiers, credentials or other private text in any format.
+    markers = (
+        "Access denied", "Request blocked", "Request rejected", "Forbidden",
+        "Unauthorized", "Authorization required", "Just a moment",
+    )
+    normalized = " ".join(text.casefold().split())
+    matches = [marker for marker in markers if marker.casefold() in normalized]
+    return ". ".join(matches) + "." if matches else None
+
+
+async def _denial_message(response: httpx.Response, content_type: str) -> str | None:
+    if not content_type.startswith(("text/", "application/json", "application/problem+json")):
+        return None
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        return None
+    body = bytearray()
+    try:
+        if response.is_stream_consumed:
+            body.extend(response.content[:4096])
+        else:
+            async for chunk in response.aiter_raw():
+                body.extend(chunk[:4096 - len(body)])
+                break
+    except (httpx.RequestError, RuntimeError):
+        return None
+    return _sanitize_denial_message(bytes(body), content_type)
+
+
 class Fetcher:
     def __init__(
         self, settings: CrawlerSettings, page_limit: int | None = None, *,
@@ -176,7 +241,7 @@ class Fetcher:
         self.policy = settings.policy()
         self.client = httpx.AsyncClient(
             transport=transport if transport is not None else public_transport(self.policy, settings.concurrency),
-            trust_env=False, follow_redirects=False, timeout=settings.request_timeout_seconds,
+            verify=True, trust_env=False, follow_redirects=False, timeout=settings.request_timeout_seconds,
             headers={"User-Agent": settings.user_agent, "Accept-Encoding": "identity"},
             cookies=CookieJar(policy=RefuseCookies()),
         )
@@ -190,18 +255,23 @@ class Fetcher:
         self._last_start: dict[str, float] = defaultdict(lambda: float("-inf"))
         self._interval: dict[str, float] = defaultdict(lambda: settings.min_request_interval_seconds)
         self._paused_until: dict[str, datetime] = {}
+        self._access_paused: set[str] = set()
         self.on_robots = on_robots
 
     async def __aenter__(self) -> "Fetcher":
         return self
 
-    async def __aexit__(self, *exc) -> None:
+    async def __aexit__(self, *_exc) -> None:
         await self.client.aclose()
 
     def pause_host(self, url: str, until: datetime) -> None:
         host = urlsplit(url).hostname
         if host in self.policy.hosts:
             self._paused_until[host] = max(until, self._paused_until.get(host, until))
+
+    def pause_access(self, host: str) -> None:
+        if host in self.policy.hosts:
+            self._access_paused.add(host)
 
     async def robots_for(self, url: str) -> RobotsRules:
         parts = urlsplit(self.policy.url(url, auxiliary=True))
@@ -225,13 +295,24 @@ class Fetcher:
         started = monotonic()
         url = requested
         status: int | None = None
+        normalized_url: str | None = None
+        redirected = False
+        response_headers: dict[str, str] = {}
+        response_content_type: str | None = None
+        response_message: str | None = None
 
         def result(**kwargs) -> FetchResult:
-            return FetchResult(requested, url, status, int((monotonic() - started) * 1000), utcnow(), **kwargs)
+            return FetchResult(
+                requested, url, status, int((monotonic() - started) * 1000), utcnow(),
+                normalized_url=normalized_url, request_method="GET", redirected=redirected,
+                response_headers=response_headers, response_message=response_message,
+                content_type=response_content_type, **kwargs,
+            )
 
         try:
             async with asyncio.timeout(self.settings.request_timeout_seconds):
                 url = self.policy.url(url, auxiliary=purpose != "page")
+                normalized_url = url
                 initial_host = urlsplit(url).hostname
                 seen: set[str] = set()
                 for hop in range(self.settings.max_redirects + 1):
@@ -240,6 +321,11 @@ class Fetcher:
                     seen.add(url)
                     host = urlsplit(url).hostname
                     status = None
+                    response_headers = {}
+                    response_content_type = response_message = None
+                    if host in self._access_paused:
+                        response_message = ACCESS_PAUSED_MESSAGE
+                        return result(failure=Failure.HTTP_DENIED)
                     if purpose != "robots":
                         rules = await self.robots_for(url)
                         if not rules.allows(url):
@@ -247,6 +333,9 @@ class Fetcher:
                             return result(failure=failure, retry_after=self._paused_until.get(host))
                     limit = self.pages if purpose == "page" else self.robots if purpose == "robots" else self.discovery
                     async with self._rate_locks[host]:
+                        if host in self._access_paused:
+                            response_message = ACCESS_PAUSED_MESSAGE
+                            return result(failure=Failure.HTTP_DENIED)
                         now = utcnow()
                         if (pause := self._paused_until.get(host)) and pause > now:
                             return result(failure=Failure.HTTP_RETRY, retry_after=pause)
@@ -259,85 +348,102 @@ class Fetcher:
                             return result(failure=Failure.BUDGET)
                         self._last_start[host] = monotonic()
 
-                    headers = {}
-                    if url == validators.url:
-                        if validators.etag:
-                            headers["If-None-Match"] = validators.etag
-                        if validators.last_modified:
-                            headers["If-Modified-Since"] = validators.last_modified
-                    async with self.client.stream("GET", url, headers=headers) as response:
-                        status = response.status_code
-                        if status in REDIRECT_STATUSES:
-                            try:
-                                destination = self.policy.url(
-                                    response.headers.get("location", ""), url, auxiliary=purpose != "page"
-                                )
-                                if (
-                                    hop == self.settings.max_redirects
-                                    or (url.startswith("https://") and not destination.startswith("https://"))
-                                    or (purpose == "robots" and urlsplit(destination).hostname != initial_host)
-                                ):
-                                    return result(failure=Failure.REDIRECT)
-                            except URLRejected:
-                                return result(failure=Failure.REDIRECT)
-                            url = destination
-                            continue
-                        if status == 304:
-                            return result(
-                                failure=None if headers else Failure.INVALID_304,
-                                validators=_cache_headers(url, response.headers),
-                            )
-                        if status != 200:
-                            failure = Failure.HTTP
-                            delay = None
-                            if status in RETRY_STATUSES:
-                                failure = Failure.HTTP_RETRY
-                                now = utcnow()
-                                delay = retry_after(response.headers.get("retry-after"), now)
-                                if status in (429, 503):
-                                    delay = delay or now + timedelta(seconds=5)
-                                if delay is not None:
-                                    self._paused_until[host] = max(delay, self._paused_until.get(host, delay))
-                            elif status in (401, 403):
-                                failure = Failure.HTTP_DENIED
-                            elif status in (404, 410):
-                                failure = Failure.HTTP_MISSING
-                            return result(failure=failure, retry_after=delay)
-                        max_bytes = self.settings.max_response_bytes if purpose == "page" else self.settings.max_discovery_bytes
-                        if purpose == "robots":
-                            max_bytes = min(max_bytes, 512_000)
-                        if response.headers.get("content-encoding", "identity").lower() != "identity":
-                            return result(failure=Failure.UNSUPPORTED)
-                        length = response.headers.get("content-length", "")
-                        if length.isascii() and length.isdigit() and (len(length) > 12 or int(length) > max_bytes):
-                            return result(failure=Failure.SIZE)
-                        raw = bytearray()
-                        digest = hashlib.sha256()
-                        # MockTransport can provide already buffered response content.
-                        if response.is_stream_consumed:
-                            raw.extend(response.content)
-                            digest.update(raw)
-                        else:
-                            async for data in response.aiter_raw():
-                                if len(raw) + len(data) > max_bytes:
-                                    return result(failure=Failure.SIZE)
-                                raw.extend(data)
-                                digest.update(data)
-                        if len(raw) > max_bytes:
-                            return result(failure=Failure.SIZE)
-                        mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                        body = bytes(raw)
-                        kind = classify(mime, body, purpose)
-                        if kind is None:
-                            return result(failure=Failure.UNSUPPORTED)
-                        return result(
-                            kind=kind, content_type=mime, validators=_cache_headers(url, response.headers),
-                            body=body, sha256=digest.hexdigest(), size=len(body),
+                        request_headers = {"Accept": ACCEPT_TYPES[purpose]}
+                        if url == validators.url:
+                            if validators.etag:
+                                request_headers["If-None-Match"] = validators.etag
+                            if validators.last_modified:
+                                request_headers["If-Modified-Since"] = validators.last_modified
+                        has_validators = any(
+                            name in request_headers for name in ("If-None-Match", "If-Modified-Since")
                         )
+                        async with self.client.stream("GET", url, headers=request_headers) as response:
+                            status = response.status_code
+                            response_headers = _safe_response_headers(response.headers)
+                            response_content_type = (
+                                response.headers.get("content-type", "").split(";", 1)[0].strip().lower() or None
+                            )
+                            if status in REDIRECT_STATUSES:
+                                redirected = True
+                                try:
+                                    destination = self.policy.url(
+                                        response.headers.get("location", ""), url, auxiliary=purpose != "page"
+                                    )
+                                    if (
+                                        hop == self.settings.max_redirects
+                                        or (url.startswith("https://") and not destination.startswith("https://"))
+                                        or (purpose == "robots" and urlsplit(destination).hostname != initial_host)
+                                    ):
+                                        return result(failure=Failure.REDIRECT)
+                                except URLRejected:
+                                    return result(failure=Failure.REDIRECT)
+                                url = destination
+                                continue
+                            if status == 304:
+                                return result(
+                                    failure=None if has_validators else Failure.INVALID_304,
+                                    validators=_cache_headers(url, response.headers),
+                                )
+                            if status != 200:
+                                failure = Failure.HTTP
+                                delay = None
+                                if status in (401, 403):
+                                    if purpose == "page":
+                                        self.pause_access(host)
+                                    try:
+                                        async with asyncio.timeout(1):
+                                            response_message = await _denial_message(response, response_content_type or "")
+                                    except TimeoutError:
+                                        pass
+                                if status in RETRY_STATUSES:
+                                    failure = Failure.HTTP_RETRY
+                                    now = utcnow()
+                                    delay = retry_after(response.headers.get("retry-after"), now)
+                                    if status in (429, 503):
+                                        delay = delay or now + timedelta(seconds=5)
+                                    if delay is not None:
+                                        self._paused_until[host] = max(delay, self._paused_until.get(host, delay))
+                                elif status in (401, 403):
+                                    failure = Failure.HTTP_DENIED
+                                elif status in (404, 410):
+                                    failure = Failure.HTTP_MISSING
+                                return result(failure=failure, retry_after=delay)
+                            max_bytes = self.settings.max_response_bytes if purpose == "page" else self.settings.max_discovery_bytes
+                            if purpose == "robots":
+                                max_bytes = min(max_bytes, 512_000)
+                            if response.headers.get("content-encoding", "identity").lower() != "identity":
+                                return result(failure=Failure.UNSUPPORTED)
+                            length = response.headers.get("content-length", "")
+                            if length.isascii() and length.isdigit() and (len(length) > 12 or int(length) > max_bytes):
+                                return result(failure=Failure.SIZE)
+                            raw = bytearray()
+                            digest = hashlib.sha256()
+                            # MockTransport can provide already buffered response content.
+                            if response.is_stream_consumed:
+                                raw.extend(response.content)
+                                digest.update(raw)
+                            else:
+                                async for data in response.aiter_raw():
+                                    if len(raw) + len(data) > max_bytes:
+                                        return result(failure=Failure.SIZE)
+                                    raw.extend(data)
+                                    digest.update(data)
+                            if len(raw) > max_bytes:
+                                return result(failure=Failure.SIZE)
+                            mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                            response_content_type = mime
+                            body = bytes(raw)
+                            kind = classify(mime, body, purpose)
+                            if kind is None:
+                                return result(failure=Failure.UNSUPPORTED)
+                            return result(
+                                kind=kind, validators=_cache_headers(url, response.headers),
+                                body=body, sha256=digest.hexdigest(), size=len(body),
+                            )
         except URLRejected:
             return result(failure=Failure.BLOCKED)
         except (TimeoutError, httpx.TimeoutException):
-            return result(failure=Failure.TIMEOUT)
+            return result(failure=Failure.HTTP_DENIED if status in (401, 403) else Failure.TIMEOUT)
         except httpx.RequestError as error:
             original: BaseException | None = error
             while original is not None:

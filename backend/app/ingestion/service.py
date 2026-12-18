@@ -52,6 +52,8 @@ class Ingestion:
     async def load_host_pauses(self) -> None:
         for url, date in await asyncio.to_thread(self.repository.host_pauses):
             self.fetcher.pause_host(url, date)
+        for host in await asyncio.to_thread(self.repository.paused_access_hosts):
+            self.fetcher.pause_access(host)
 
     async def _archive(self, result: FetchResult) -> ArchiveResult | None:
         if result.body is None or result.kind is None or result.sha256 is None:
@@ -69,6 +71,9 @@ class Ingestion:
             failure = Failure.STORAGE
         return DiscoveryFetch(
             method=method, requested_url=result.requested_url, final_url=result.final_url,
+            normalized_url=result.normalized_url, request_method=result.request_method,
+            redirected=result.redirected, response_headers=result.response_headers,
+            response_message=result.response_message,
             parent_url=parent, http_status=result.status, content_type=result.content_type,
             failure=failure, sha256=result.sha256, storage_uri=archive.reference if archive else None,
             size=archive.size if archive else None, duration_ms=result.duration_ms,
@@ -286,6 +291,9 @@ class Ingestion:
             for _ in range(min(self.settings.concurrency, limit)):
                 workers.create_task(worker())
         status = await asyncio.to_thread(self.repository.status)
+        paused_jobs = await asyncio.to_thread(
+            self.repository.paused_queued_access_jobs, source_id, job_type,
+        )
         return {
             "recovered": recovered, "page_requests": self.fetcher.pages.consumed,
             "robots_requests": self.fetcher.robots.consumed, "outcomes": dict(outcomes),
@@ -294,6 +302,7 @@ class Ingestion:
             "deduplicated_downloads": reused, "versions_created": changes["new"] + changes["changed"],
             "recursive_discovery": report.summary(),
             "queue_size": status["jobs"].get("queued", 0),
+            "access_paused_jobs": paused_jobs,
         }
 
     async def _crawl_claim(self, claim: Claim, report: DiscoveryReport) -> CrawlResult:
@@ -301,6 +310,7 @@ class Ingestion:
         if not claim.latest_ref or not await asyncio.to_thread(self.storage.exists, claim.latest_ref):
             validators = Validators()
         result = await self.fetcher.fetch(claim.url, validators=validators)
+        result = replace(result, requested_url=claim.original_url)
         archive = None
         canonical_hint = None
         discovered = 0

@@ -102,6 +102,11 @@ class FetchResult:
     size: int | None = None
     failure: Failure | None = None
     retry_after: datetime | None = None
+    normalized_url: str | None = None
+    request_method: str = "GET"
+    redirected: bool = False
+    response_headers: dict[str, str] = field(default_factory=dict)
+    response_message: str | None = None
 
     @property
     def error_description(self) -> str | None:

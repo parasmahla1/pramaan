@@ -48,7 +48,11 @@ class CrawlerSettings(BaseSettings):
     respect_robots: bool = True
     refresh_interval_hours: float = Field(24, gt=0, le=8760)
     lease_seconds: int = Field(600, ge=30, le=3600)
-    user_agent: str = Field("PramaanResearchCrawler/0.1", pattern=r"^[A-Za-z_-]+(?:[ /][\x20-\x7e]*)?$", max_length=200)
+    user_agent: str = Field(
+        "PramaanResearchCrawler/0.2 (+https://github.com/parasmahla1/pramaan)",
+        pattern=r"^[A-Za-z_-]+(?:[ /][\x20-\x7e]*)?$",
+        max_length=200,
+    )
     storage_path: Path = Path("data/raw")
 
     @field_validator("allowed_domains")
