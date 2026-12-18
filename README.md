@@ -1,6 +1,6 @@
 # Pramaan
 
-Pramaan — **An Assistant That Proves Every Answer** — is an AI-powered banking assistant project for AU Small Finance Bank. This repository currently contains only the initial development scaffold; application features have not been implemented.
+Pramaan — **An Assistant That Proves Every Answer** — is an AI-powered banking assistant project for AU Small Finance Bank.
 
 ## Technology stack
 
