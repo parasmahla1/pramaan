@@ -7,7 +7,7 @@ setup:
 	$(PYTHON) -m venv backend/.venv
 	$(BACKEND_PYTHON) -m pip install --upgrade pip
 	$(BACKEND_PYTHON) -m pip install -r backend/requirements.txt
-	cd frontend && npm install
+	cd frontend && npm ci
 
 backend:
 	cd backend && .venv/bin/python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000

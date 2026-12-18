@@ -1,11 +1,11 @@
 fastapi
 uvicorn[standard]
 python-dotenv
-pydantic
-pydantic-settings
-sqlalchemy
-psycopg[binary]
+pydantic>=2,<3
+pydantic-settings>=2,<3
+sqlalchemy>=2,<3
+psycopg[binary]>=3,<4
 pgvector
-alembic
+alembic>=1.16,<2
 pytest
 httpx

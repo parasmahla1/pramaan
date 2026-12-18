@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import TYPE_CHECKING
+from uuid import UUID
+
+from sqlalchemy import (
+    CheckConstraint, DateTime, ForeignKey, Index, Select, Text, UniqueConstraint,
+    func, select, text,
+)
+from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
+
+from app.db.base import Base
+from app.models.enums import ProcessingStatus
+from app.models.mixins import CreatedRecord, enum_column
+from app.models.source_document import SourceDocument
+
+if TYPE_CHECKING:
+    from app.models.document_chunk import DocumentChunk
+    from app.models.fact_evidence import FactEvidence
+
+
+class DocumentVersion(CreatedRecord, Base):
+    __tablename__ = "document_versions"
+    __table_args__ = (
+        UniqueConstraint("source_document_id", "version_number"),
+        CheckConstraint("version_number > 0", name="positive_version_number"),
+        CheckConstraint("http_status BETWEEN 100 AND 599", name="http_status_range"),
+        Index("ix_document_versions_source_hash", "source_document_id", "content_hash"),
+        Index(
+            "ix_document_versions_ready", "source_document_id", "version_number",
+            postgresql_where=text("processing_status = 'ready'"),
+        ),
+    )
+
+    source_document_id: Mapped[UUID] = mapped_column(
+        ForeignKey("source_documents.id", ondelete="RESTRICT")
+    )
+    version_number: Mapped[int]
+    content_hash: Mapped[str] = mapped_column(Text)
+    extracted_text: Mapped[str] = mapped_column(Text)
+    storage_uri: Mapped[str | None] = mapped_column(Text)
+    http_status: Mapped[int | None]
+    content_type: Mapped[str | None] = mapped_column(Text)
+    extractor_version: Mapped[str] = mapped_column(Text)
+    processing_status: Mapped[ProcessingStatus] = mapped_column(
+        enum_column(ProcessingStatus, "processing_status"),
+        server_default=ProcessingStatus.PENDING,
+    )
+    crawled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    source_document: Mapped[SourceDocument] = relationship(back_populates="versions")
+    chunks: Mapped[list[DocumentChunk]] = relationship(
+        back_populates="document_version", passive_deletes="all",
+        order_by="DocumentChunk.chunk_index",
+    )
+    evidence: Mapped[list[FactEvidence]] = relationship(
+        back_populates="document_version", passive_deletes="all"
+    )
+
+    @classmethod
+    def current(cls, source_document_id: UUID) -> Select[tuple[DocumentVersion]]:
+        return (
+            select(cls)
+            .where(
+                cls.source_document_id == source_document_id,
+                cls.processing_status == ProcessingStatus.READY,
+            )
+            .order_by(cls.version_number.desc())
+            .limit(1)
+        )
+
+    @classmethod
+    def next_version_number(cls, session: Session, source_document_id: UUID) -> int:
+        """Reserve allocation order until the caller's transaction ends."""
+        session.execute(
+            select(SourceDocument.id)
+            .where(SourceDocument.id == source_document_id)
+            .with_for_update()
+        ).scalar_one()
+        session.flush()
+        latest = session.scalar(
+            select(func.max(cls.version_number)).where(
+                cls.source_document_id == source_document_id
+            )
+        )
+        return (latest or 0) + 1

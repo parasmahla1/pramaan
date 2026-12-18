@@ -12,7 +12,7 @@ Pramaan — **An Assistant That Proves Every Answer** — is an AI-powered banki
 ## Prerequisites
 
 - Python 3.12 or newer
-- Node.js and npm
+- Node.js 24 and npm
 - Docker Engine/Desktop with the Docker Compose plugin
 - Git
 - GNU Make (optional; commands can also be run directly)
@@ -53,7 +53,7 @@ Copy-Item backend/.env.example backend/.env
 Copy-Item frontend/.env.example frontend/.env
 ```
 
-Database defaults are provided for local development. If you change the database password, update `DATABASE_URL` in the relevant `.env` files and set `POSTGRES_PASSWORD` in the environment used by Docker Compose.
+Database defaults are provided for local development. If you change the database password, update `DATABASE_URL` in `backend/.env` and set `POSTGRES_PASSWORD` in the environment used by Docker Compose.
 
 ## Backend setup
 
@@ -83,7 +83,7 @@ Interactive API documentation is available at `/docs` (with ReDoc at `/redoc`).
 
 ```sh
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -91,44 +91,22 @@ Vite prints the local URL (normally `http://localhost:5173`). On Windows, use th
 
 ## Database setup
 
-Start PostgreSQL with pgvector:
+Start PostgreSQL, then apply the Alembic migrations.
 
 ```sh
-docker compose up -d db
-```
-
-Check service health and stop the database:
-
-```sh
-docker compose ps
-docker compose down
-```
-
-The database is exposed on port `5432` and its data persists in the `postgres_data` Docker volume. On first initialization, Compose enables the installed pgvector extension. By default, Compose uses `pramaan_db`, `pramaan_user`, and the development-only password `change_me`. Set `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, or `POSTGRES_PORT` in the shell or a Compose `.env` file to override these defaults. Keep the credentials in `DATABASE_URL` in `backend/.env` aligned with those Compose values.
-
-Run the database initialization step once the database is healthy to ensure the pgvector extension exists (this does not create business tables):
-
-```sh
+docker compose up -d --wait db
 cd backend
-.venv/bin/python -m app.db.init_db
+.venv/bin/python -m alembic upgrade head
+.venv/bin/python -m alembic current
 ```
 
-Database migrations use Alembic and the `DATABASE_URL` configured for the backend. Create a migration after adding SQLAlchemy models, then apply it:
+Compose publishes PostgreSQL to localhost on port `5432` by default and retains data in the `postgres_data` volume. Set `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, or `POSTGRES_PORT` in the root Compose environment and update `DATABASE_URL` in `backend/.env` to match. Alembic enables pgvector and creates the domain schema. On Windows, use `.venv\Scripts\python.exe` in place of `.venv/bin/python`.
 
-```sh
-cd backend
-.venv/bin/alembic revision --autogenerate -m "describe schema change"
-.venv/bin/alembic upgrade head
-```
+## Tests
 
-Import new model modules from `app/models/__init__.py` so Alembic can detect their metadata during autogeneration. Check the current migration revision with `.venv/bin/alembic current`. No initial migration is included because the backend has no business tables yet.
+From `backend`, run `.venv/bin/python -m pytest -q`. Set `TEST_DATABASE_URL` for the full PostgreSQL integration suite using the isolated setup in [Development setup](docs/development-setup.md). From `frontend`, run `npm run build` to verify TypeScript and the production build.
 
-Run backend tests from the repository root with:
-
-```sh
-cd backend
-.venv/bin/python -m pytest
-```
+See the [database schema](docs/database-schema.md), [Stages 1 and 2 audit](docs/stage-1-2-audit.md) and [Stage 3 completion report](docs/stage-3-completion.md).
 
 ## Make commands
 
